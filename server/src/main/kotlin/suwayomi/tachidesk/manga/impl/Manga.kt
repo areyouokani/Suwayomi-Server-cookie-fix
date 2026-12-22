@@ -24,6 +24,7 @@ import io.github.reactivecircus.cache4k.Cache
 import io.javalin.http.HttpStatus
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
 import okhttp3.CacheControl
 import okhttp3.Response
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -96,12 +97,93 @@ object Manga {
         }
     }
 
-    suspend fun fetchMangaAndChapters(
+    private data class ChapterSnapshot(
+        val url: String,
+        val name: String,
+        val chapterNumber: Float,
+        val scanlator: List<String>,
+        val dateUpload: Long,
+        val memo: JsonObject,
+    )
+
+    private fun normalizeCsvList(value: String?): List<String> =
+        value
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.distinct()
+            .orEmpty()
+
+    private fun normalizeChapterNumber(number: Float): Float =
+        when {
+            number == -2f -> -2f
+            !number.isFinite() || number < 0f -> -1f
+            else -> number
+        }
+
+    private fun hasMangaDetailsUpdate(
+        mangaEntry: ResultRow,
+        returnedManga: SManga,
+    ): Boolean {
+        val returnedTitle = runCatching { returnedManga.title }.getOrNull()
+        if (!returnedTitle.isNullOrEmpty() && returnedTitle != mangaEntry[MangaTable.title]) {
+            return true
+        }
+        if (!returnedManga.thumbnail_url.isNullOrEmpty() && returnedManga.thumbnail_url != mangaEntry[MangaTable.thumbnail_url]) {
+            return true
+        }
+        if (returnedManga.artist != null && returnedManga.artist != mangaEntry[MangaTable.artist]) {
+            return true
+        }
+        if (returnedManga.author != null && returnedManga.author != mangaEntry[MangaTable.author]) {
+            return true
+        }
+        if (returnedManga.description != null && returnedManga.description != mangaEntry[MangaTable.description]) {
+            return true
+        }
+        if (returnedManga.genre != null && normalizeCsvList(returnedManga.genre) != normalizeCsvList(mangaEntry[MangaTable.genre])) {
+            return true
+        }
+        if (returnedManga.status != mangaEntry[MangaTable.status]) {
+            return true
+        }
+        if (returnedManga.update_strategy.name != mangaEntry[MangaTable.updateStrategy]) {
+            return true
+        }
+        if (returnedManga.memo != mangaEntry[MangaTable.memo]) {
+            return true
+        }
+        return false
+    }
+
+    private fun hasChapterListUpdate(
+        inputChapters: List<ChapterSnapshot>,
+        returnedChapters: List<SChapter>,
+    ): Boolean {
+        if (returnedChapters.isEmpty()) {
+            return false
+        }
+        if (returnedChapters.size != inputChapters.size) {
+            return true
+        }
+        return inputChapters.zip(returnedChapters).any { (input, returned) ->
+            val returnedUrl = runCatching { returned.url }.getOrNull()
+            val returnedName = runCatching { returned.name }.getOrNull()
+            returnedUrl != input.url ||
+                returnedName != input.name ||
+                normalizeChapterNumber(returned.chapter_number) != normalizeChapterNumber(input.chapterNumber) ||
+                normalizeCsvList(returned.scanlator) != input.scanlator ||
+                returned.date_upload != input.dateUpload ||
+                returned.memo != input.memo
+        }
+    }
+
+    private suspend fun fetchMangaAndChaptersWithSnapshot(
         mangaEntry: ResultRow,
         source: Source,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate {
+    ): Pair<SMangaUpdate, List<ChapterSnapshot>> {
         val sManga =
             SManga.create().apply {
                 url = mangaEntry[MangaTable.url]
@@ -116,31 +198,50 @@ object Manga {
                 memo = mangaEntry[MangaTable.memo]
                 initialized = mangaEntry[MangaTable.initialized]
             }
-        val sChapters =
+        val chapterRows =
             transaction {
                 ChapterTable
                     .selectAll()
                     .where { ChapterTable.manga eq mangaEntry[MangaTable.id] }
                     .orderBy(ChapterTable.sourceOrder to SortOrder.DESC)
                     .map {
-                        SChapter.create().apply {
-                            url = it[ChapterTable.url]
-                            name = it[ChapterTable.name]
-                            chapter_number = it[ChapterTable.chapter_number]
-                            scanlator = it[ChapterTable.scanlator]
-                            date_upload = it[ChapterTable.date_upload]
-                            memo = it[ChapterTable.memo]
-                        }
+                        ChapterSnapshot(
+                            url = it[ChapterTable.url],
+                            name = it[ChapterTable.name],
+                            chapterNumber = it[ChapterTable.chapter_number],
+                            scanlator = normalizeCsvList(it[ChapterTable.scanlator]),
+                            dateUpload = it[ChapterTable.date_upload],
+                            memo = it[ChapterTable.memo],
+                        ) to
+                            SChapter.create().apply {
+                                url = it[ChapterTable.url]
+                                name = it[ChapterTable.name]
+                                chapter_number = it[ChapterTable.chapter_number]
+                                scanlator = it[ChapterTable.scanlator]
+                                date_upload = it[ChapterTable.date_upload]
+                                memo = it[ChapterTable.memo]
+                            }
                     }
             }
+        val inputSnapshots = chapterRows.map { it.first }
+        val sChapters = chapterRows.map { it.second }
 
-        return source.getMangaUpdate(
-            sManga,
-            sChapters,
-            fetchDetails = fetchDetails,
-            fetchChapters = fetchChapters,
-        )
+        val update =
+            source.getMangaUpdate(
+                sManga,
+                sChapters,
+                fetchDetails = fetchDetails,
+                fetchChapters = fetchChapters,
+            )
+        return update to inputSnapshots
     }
+
+    suspend fun fetchMangaAndChapters(
+        mangaEntry: ResultRow,
+        source: Source,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate = fetchMangaAndChaptersWithSnapshot(mangaEntry, source, fetchDetails, fetchChapters).first
 
     suspend fun fetchManga(mangaId: Int): SManga? {
         return mangaInfoMutex.get(mangaId) { Mutex() }.withLock {
@@ -170,23 +271,35 @@ object Manga {
             val source =
                 getSourceOrNull(mangaEntry[MangaTable.sourceReference])
                     ?: throw NullPointerException("Missing source ${mangaEntry[MangaTable.sourceReference]}")
-            val mangaUpdate =
-                fetchMangaAndChapters(
+            val (mangaUpdate, inputChapters) =
+                fetchMangaAndChaptersWithSnapshot(
                     mangaEntry,
                     source,
                     fetchDetails = updateManga,
                     fetchChapters = updateChapters,
                 )
 
-            if (updateManga) {
-                updateMangaDatabase(mangaEntry, source, mangaUpdate.manga)
+            val returnedManga =
+                if (updateManga) {
+                    mangaUpdate.manga
+                } else {
+                    runCatching { mangaUpdate.manga }.getOrNull()
+                }
+            if (updateManga || (returnedManga != null && hasMangaDetailsUpdate(mangaEntry, returnedManga))) {
+                updateMangaDatabase(mangaEntry, source, returnedManga!!)
                 mangaEntry =
                     transaction {
                         MangaTable.selectAll().where { MangaTable.id eq mangaId }.first()
                     }
             }
-            if (updateChapters) {
-                Chapter.updateChapterListDatabase(mangaEntry, mangaUpdate.chapters, source)
+            val returnedChapters =
+                if (updateChapters) {
+                    mangaUpdate.chapters
+                } else {
+                    runCatching { mangaUpdate.chapters }.getOrNull()
+                }
+            if (updateChapters || (returnedChapters != null && hasChapterListUpdate(inputChapters, returnedChapters))) {
+                Chapter.updateChapterListDatabase(mangaEntry, returnedChapters!!, source)
             }
         }
     }
